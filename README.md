@@ -6,12 +6,12 @@
 | | |
 | --- | --- |
 | **Problem** | When an agent crashes between a side effect and its acknowledgement, a naive retry runs the effect twice. |
-| **Result** | Transactional outbox/inbox with payload-bound deduplication passes **12/12** defined failure cases. |
+| **Result** | A transactional outbox/inbox with payload-bound deduplication passes 12/12 defined failure cases. |
 | **Try it** | `pip install -e .` then `python -m resilient_runtime outbox-demo --output artifacts/ack-gap.json` |
 <!-- /at-a-glance -->
 
 
-The receiver commits a credit. The sender dies before recording the acknowledgement. On restart, should the command run again?
+The receiver commits a credit, and then the sender dies before it records the acknowledgement. On restart, the sender cannot tell whether the command already ran.
 
 This implementation redelivers the same message. The receiver checks its retained inbox key and payload, then returns a duplicate receipt without adding another credit. Sender and receiver use separate SQLite databases; there is no transaction spanning them.
 
@@ -22,9 +22,9 @@ This implementation redelivers the same message. The receiver checks its retaine
 | Dispatcher restarts | Second attempt, accepted ACK | Duplicate receipt; still seven units |
 | Final allowed attempt loses ACK | Can end as a dead letter | Credit may already be committed |
 
-The last row matters: a dead letter does not prove that no effect occurred.
+As the last row shows, a dead letter does not prove that no effect occurred.
 
-## Follow that failure
+## Run the demo
 
 ```sh
 python -m pip install -e .
@@ -32,7 +32,7 @@ python -m resilient_runtime outbox-demo --output artifacts/ack-gap.json
 python -m resilient_runtime outbox-evaluate --output artifacts/delivery-cases.json
 ```
 
-The [recorded replay](replays/outbox-demo.json) shows both durable stores before and after recovery. The protocol experiment passed **12/12 defined cases**, including eight concurrent deliveries, an admission race, payload conflict, outage/restart, and an actual child-process exit after receiver commit. This is an invariant count, not an availability percentage.
+The [recorded replay](replays/outbox-demo.json) shows both durable stores before and after recovery. The protocol experiment passed 12/12 defined cases, including eight concurrent deliveries, an admission race, a payload conflict, an outage and restart, and an actual child-process exit after the receiver commits. That figure counts cases whose invariants held; it is not an availability percentage.
 
 ```mermaid
 sequenceDiagram
@@ -49,7 +49,7 @@ sequenceDiagram
     D->>S: ACK only under the current lease
 ```
 
-## Put a workflow on the outbox
+## Using the outbox
 
 ```python
 from resilient_runtime import Action
@@ -64,20 +64,20 @@ with Receiver("receiver.sqlite") as receiver, Dispatcher("workflow.sqlite", rece
     print(receiver.snapshot())
 ```
 
-Workflow completion means the intent is durable, not that the receiver has applied it. Admission reserves future enqueue slots when a plan is submitted. The default backlog limit is 128 reserved or undelivered messages; delivery attempts are capped at five. Dead letters retain capacity until reconciliation. Message identity includes a persistent sender namespace, workflow, and action; a changed payload cannot reuse an inbox key.
+When a workflow completes, its intent is durable, but that does not mean the receiver has applied it. Admission reserves future enqueue slots when a plan is submitted. The default backlog limit is 128 reserved or undelivered messages; delivery attempts are capped at five. Dead letters count against capacity until they are reconciled. Message identity includes a persistent sender namespace, workflow, and action; a changed payload cannot reuse an inbox key.
 
-A lease epoch fences sender queue updates. It cannot retract a receiver transaction. Cancellation stops uncommitted workflow actions, while already committed outbox intents remain deliverable. The `delivered` result flag means the sender accepted an ACK; `False` leaves the receiver outcome potentially uncertain.
+A lease epoch fences sender queue updates, but it cannot undo a receiver transaction. Cancellation stops uncommitted workflow actions; outbox intents that already committed can still be delivered. The `delivered` result flag means the sender accepted an ACK. A `False` result can leave the receiver's outcome unknown.
 
 ## Local execution and checks
 
-The base `Runtime` also supports fictional credits entirely within one database. Its effect, ledger, checkpoint, and event share a transaction; attempts are persisted separately. Final commit gates check cancellation, deadlines, and lease ownership. Invocation deadlines are cooperative and cannot kill a stuck Python hook.
+The base `Runtime` also applies fictional credits inside a single database. Its effect, ledger, checkpoint, and event share a transaction; attempts are stored separately. Just before each action's transaction commits, it checks cancellation, deadlines, and lease ownership. Invocation deadlines are cooperative and cannot kill a stuck Python hook.
 
 ```sh
 python -m resilient_runtime evaluate --output artifacts/local-faults.json
 python -m unittest discover -s verification -v
 ```
 
-The recorded local evaluation passes **31/31 scenarios**. The complete suite contains **64 tests**, including separate connections, real concurrent deliveries, and abrupt process exits.
+The recorded local evaluation passes 31/31 scenarios. The full suite has 64 tests, including ones that cover separate connections, concurrent deliveries from multiple threads, and abrupt process exits.
 
 ```text
 src/resilient_runtime/runtime.py             local workflow state machine
@@ -89,4 +89,4 @@ operations/outbox-protocol.md                failure matrix and assumptions
 dev/check_runtime.py                        package and CLI verification
 ```
 
-[Commit boundaries](operations/commit-boundaries.md), [failure regressions](operations/failure-regressions.md), [fault scenarios](operations/fault-scenarios.md), and [ACK-gap results](operations/ack-gap-results.md) separate the local and two-store guarantees. The transport is an in-process adapter between real durable files. Inbox retention, stable message identity, continued scheduling, and receiver availability are assumptions. The code does not provide automatic reconciliation, authenticated transport, cross-database atomicity, or universal exactly-once delivery.
+[Commit boundaries](operations/commit-boundaries.md), [failure regressions](operations/failure-regressions.md), [fault scenarios](operations/fault-scenarios.md), and [ACK-gap results](operations/ack-gap-results.md) describe the local and two-store guarantees separately. The transport is an in-process adapter between two durable SQLite files. The design assumes inbox retention, stable message identity, continued scheduling, and receiver availability. The code does not provide automatic reconciliation, authenticated transport, or cross-database atomicity. It also does not guarantee in all cases that each effect happens, or that it happens only once.
